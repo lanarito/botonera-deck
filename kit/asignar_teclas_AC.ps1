@@ -17,12 +17,14 @@ Write-Host "Backup: $bak"
 
 # seccion, tecla (codigo virtual), modificadores (17=Ctrl 18=Alt 16=Shift), descripcion
 $map = @(
-  @('ACTION_CHANGE_CAMERA',   '0x81', '',           'CAMARA = F18'),
+  @('ACTION_CHANGE_CAMERA',   '0x70', '',           'CAMARA = F1'),
   @('GLANCELEFT',             '0x51', '',           'MIRAR IZQ = Q'),
   @('GLANCERIGHT',            '0x45', '',           'MIRAR DER = E'),
   @('GLANCEBACK',             '0x57', '',           'MIRAR ATRAS = W'),
-  @('__EXT_SEAT_FOV_INCREASE','0x6B', '',           'FOV + = Num+'),
+  @('__EXT_SEAT_FOV_INCREASE','0x83', '',           'FOV + = F20'),
   @('__EXT_SEAT_FOV_DECREASE','0x6D', '',           'FOV - = Num-'),
+  @('GEARDN',                 '-1',   '',           'Quitar Ctrl izq de bajar cambio (evita rebaje con Ctrl+I/J/L)'),
+  @('GEARUP',                 '-1',   '',           'Quitar Espacio de subir cambio'),
   @('__EXT_SEAT_UP',          '0x68', '',           'CAM ARRIBA = Num8'),
   @('__EXT_SEAT_DOWN',        '0x62', '',           'CAM ABAJO = Num2'),
   @('__EXT_SEAT_FORWARD',     '0x7D', '',           'ADELANTE = F14'),
