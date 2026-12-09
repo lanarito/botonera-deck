@@ -596,7 +596,8 @@ class Botonera
     [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr hwnd);
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, uint uCmd);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
-    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    static bool IsElevatedHelper = false;
 
     static string WinTitle(IntPtr h)
     {
@@ -660,10 +661,15 @@ class Botonera
             if (pids.Count == 0) continue;
             IntPtr found = IntPtr.Zero;
             EnumWindows(delegate(IntPtr h, IntPtr lp) {
-                if (!IsWindowVisible(h) && !IsIconic(h)) return true;
+                if (!IsWindowVisible(h)) return true; // las ocultas en bandeja (tray) tienen vis=false -> se despiertan relanzando el exe
                 if (GetWindow(h, 4) != IntPtr.Zero) return true; // ignora ventanas hijas/popups con owner
                 uint pid; GetWindowThreadProcessId(h, out pid);
                 if (!pids.Contains((int)pid)) return true;
+                if (!IsIconic(h))
+                {
+                    RECT wr; GetWindowRect(h, out wr);
+                    if ((wr.R - wr.L) < 160 || (wr.B - wr.T) < 100) return true; // ignora helpers invisibles de bandeja (ej. 20x39 de SimHub)
+                }
                 string title = WinTitle(h);
                 if (IsIgnoredWindow(pn, title)) return true;
                 found = h; return false;
@@ -679,9 +685,38 @@ class Botonera
             return FindWindowForProcs(new string[] { "acs", "Content Manager", "AcTools Content Manager" });
         return FindWindowForProcs(new string[] { procName }, exePath);
     }
+    static bool TryDelegateElevatedPlace(IntPtr h, bool secondary)
+    {
+        if (IsElevatedHelper || h == IntPtr.Zero) return false;
+        if (SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, 0x0017)) return false; // 0x17 = NOSIZE|NOMOVE|NOZORDER|NOACTIVATE
+        if (Marshal.GetLastWin32Error() != 5) return false; // 5 = ERROR_ACCESS_DENIED (proceso administrador como SimHub)
+        try
+        {
+            string self = Process.GetCurrentProcess().MainModule.FileName;
+            var psi = new ProcessStartInfo(self, "--place " + h.ToInt64() + (secondary ? " 1" : " 0"))
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+            var p = Process.Start(psi);
+            if (p != null) p.WaitForExit(2000);
+            return true;
+        }
+        catch { return false; }
+    }
+    static void BringWindow(IntPtr h, bool secondary)
+    {
+        if (h == IntPtr.Zero) return;
+        if (TryDelegateElevatedPlace(h, secondary)) return;
+        if (secondary) PlaceOnSecondary(h);
+        else ForceFront(h);
+    }
     static void PlaceOnSecondary(IntPtr found)
     {
-        RECT secMon, sec; if (found == IntPtr.Zero || !GetSecondaryAreas(out secMon, out sec)) { ForceFront(found); return; }
+        if (found == IntPtr.Zero) return;
+        if (TryDelegateElevatedPlace(found, true)) return;
+        RECT secMon, sec; if (!GetSecondaryAreas(out secMon, out sec)) { ForceFront(found); return; }
         if (IsIconic(found)) ShowWindow(found, 9); // SW_RESTORE solo si estaba minimizada
         RECT wr; GetWindowRect(found, out wr);
         int mx = (wr.L + wr.R) / 2, my = (wr.T + wr.B) / 2;
@@ -728,8 +763,7 @@ class Botonera
             IntPtr existing = FindAppWindow(p, pn);
             if (existing != IntPtr.Zero)
             {
-                if (screen == "secondary") PlaceOnSecondary(existing);
-                else ForceFront(existing);
+                BringWindow(existing, screen == "secondary");
                 Log("ya abierto -> al frente: " + pn);
                 return;
             }
@@ -1834,8 +1868,20 @@ class Botonera
         }
     }
 
-    static void Main()
+    static void Main(string[] args)
     {
+        if (args != null && args.Length >= 2 && args[0] == "--place")
+        {
+            IsElevatedHelper = true;
+            long hv;
+            if (long.TryParse(args[1], out hv) && hv != 0)
+            {
+                bool sec = args.Length >= 3 && args[2] == "1";
+                if (sec) PlaceOnSecondary(new IntPtr(hv));
+                else ForceFront(new IntPtr(hv));
+            }
+            return;
+        }
         bool created;
         AppMutex = new Mutex(true, "Local\\BotoneraTabletLanaro", out created);
         if (!created) return;
