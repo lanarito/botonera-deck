@@ -592,17 +592,42 @@ class Botonera
     [DllImport("user32.dll")] static extern bool EnumWindows(WinEnumProc cb, IntPtr lParam);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder sb, int maxCount);
+    [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, uint uCmd);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
-    static bool GetSecondaryWorkArea(out RECT area)
+
+    static string WinTitle(IntPtr h)
     {
-        RECT found = new RECT(); bool ok = false;
+        int len = GetWindowTextLength(h);
+        if (len <= 0) return "";
+        var sb = new StringBuilder(len + 2);
+        GetWindowText(h, sb, sb.Capacity);
+        return sb.ToString();
+    }
+    static bool IsIgnoredWindow(string procName, string title)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return true;
+        if (title == "Default IME" || title == "MSCTFIME UI") return true;
+        if (title.IndexOf("(HTML Renderer)", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        if (procName != null && procName.Equals("SimHubWPF", StringComparison.OrdinalIgnoreCase) &&
+            title.IndexOf("SimHub", StringComparison.OrdinalIgnoreCase) < 0) return true;
+        return false;
+    }
+    static bool GetSecondaryAreas(out RECT mon, out RECT work)
+    {
+        RECT fMon = new RECT(), fWork = new RECT(); bool ok = false;
         EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hm, IntPtr hdc, ref RECT r, IntPtr d) {
             var mi = new MONITORINFO(); mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
-            if (GetMonitorInfo(hm, ref mi) && (mi.dwFlags & 1) == 0) { found = mi.rcWork; ok = true; return false; }
+            if (GetMonitorInfo(hm, ref mi) && (mi.dwFlags & 1) == 0) { fMon = mi.rcMonitor; fWork = mi.rcWork; ok = true; return false; }
             return true;
         }, IntPtr.Zero);
-        area = found; return ok;
+        mon = fMon; work = fWork; return ok;
+    }
+    static bool GetSecondaryWorkArea(out RECT area)
+    {
+        RECT m; return GetSecondaryAreas(out m, out area);
     }
     static string TargetProcName(string exePath, string args)
     {
@@ -613,36 +638,75 @@ class Botonera
         }
         return Path.GetFileNameWithoutExtension(exePath);
     }
+    static IntPtr FindWindowForProcs(string[] procNames, string exactExe = null)
+    {
+        foreach (var pn in procNames)
+        {
+            if (string.IsNullOrEmpty(pn)) continue;
+            var pids = new HashSet<int>();
+            foreach (var pr in Process.GetProcessesByName(pn))
+            {
+                if (!string.IsNullOrEmpty(exactExe) && pn.Equals("app", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        string mf = pr.MainModule.FileName;
+                        if (!string.IsNullOrEmpty(mf) && !string.Equals(mf, exactExe, StringComparison.OrdinalIgnoreCase)) continue;
+                    }
+                    catch { }
+                }
+                pids.Add(pr.Id);
+            }
+            if (pids.Count == 0) continue;
+            IntPtr found = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr h, IntPtr lp) {
+                if (!IsWindowVisible(h) && !IsIconic(h)) return true;
+                if (GetWindow(h, 4) != IntPtr.Zero) return true; // ignora ventanas hijas/popups con owner
+                uint pid; GetWindowThreadProcessId(h, out pid);
+                if (!pids.Contains((int)pid)) return true;
+                string title = WinTitle(h);
+                if (IsIgnoredWindow(pn, title)) return true;
+                found = h; return false;
+            }, IntPtr.Zero);
+            if (found != IntPtr.Zero) return found;
+        }
+        return IntPtr.Zero;
+    }
+    static IntPtr FindAppWindow(string exePath, string procName)
+    {
+        if (string.IsNullOrEmpty(procName)) return IntPtr.Zero;
+        if (procName.Equals("Content Manager", StringComparison.OrdinalIgnoreCase))
+            return FindWindowForProcs(new string[] { "acs", "Content Manager", "AcTools Content Manager" });
+        return FindWindowForProcs(new string[] { procName }, exePath);
+    }
     static void PlaceOnSecondary(IntPtr found)
     {
-        RECT sec; if (found == IntPtr.Zero || !GetSecondaryWorkArea(out sec)) return;
-        int sw = sec.R - sec.L, sh = sec.B - sec.T;
-        ShowWindow(found, 9);
+        RECT secMon, sec; if (found == IntPtr.Zero || !GetSecondaryAreas(out secMon, out sec)) { ForceFront(found); return; }
+        if (IsIconic(found)) ShowWindow(found, 9); // SW_RESTORE solo si estaba minimizada
         RECT wr; GetWindowRect(found, out wr);
-        int w = Math.Min(Math.Max(wr.R - wr.L, 900), sw);
-        int h = Math.Min(Math.Max(wr.B - wr.T, 600), sh);
-        int x = sec.L + Math.Max(0, (sw - w) / 2);
-        int y = sec.T + Math.Max(0, (sh - h) / 2);
-        SetWindowPos(found, IntPtr.Zero, x, y, w, h, 0x0040);
+        int mx = (wr.L + wr.R) / 2, my = (wr.T + wr.B) / 2;
+        bool alreadyOnSec = mx >= secMon.L && mx < secMon.R && my >= secMon.T && my < secMon.B;
+        if (!alreadyOnSec)
+        {
+            bool wasMax = IsZoomed(found);
+            if (wasMax) ShowWindow(found, 9);
+            int sw = sec.R - sec.L, sh = sec.B - sec.T;
+            GetWindowRect(found, out wr);
+            int w = Math.Min(Math.Max(wr.R - wr.L, 900), sw);
+            int h = Math.Min(Math.Max(wr.B - wr.T, 600), sh);
+            int x = sec.L + Math.Max(0, (sw - w) / 2);
+            int y = sec.T + Math.Max(0, (sh - h) / 2);
+            SetWindowPos(found, IntPtr.Zero, x, y, w, h, 0x0040);
+            if (wasMax) ShowWindow(found, 3); // SW_MAXIMIZE en el monitor secundario
+        }
         ForceFront(found);
     }
-    static void MoveToSecondary(string procName)
+    static void MoveToSecondary(string exePath, string procName)
     {
         RECT sec; if (string.IsNullOrEmpty(procName) || !GetSecondaryWorkArea(out sec)) return;
         for (int tries = 0; tries < 28; tries++)
         {
-            var pids = new HashSet<int>();
-            foreach (var pr in Process.GetProcessesByName(procName)) pids.Add(pr.Id);
-            IntPtr found = IntPtr.Zero;
-            if (pids.Count > 0)
-            {
-                EnumWindows(delegate(IntPtr h, IntPtr lp) {
-                    if (!IsWindowVisible(h) || GetWindowTextLength(h) == 0) return true;
-                    uint pid; GetWindowThreadProcessId(h, out pid);
-                    if (pids.Contains((int)pid)) { found = h; return false; }
-                    return true;
-                }, IntPtr.Zero);
-            }
+            IntPtr found = FindAppWindow(exePath, procName);
             if (found != IntPtr.Zero)
             {
                 PlaceOnSecondary(found);
@@ -659,6 +723,17 @@ class Botonera
             string p = Environment.ExpandEnvironmentVariables(path ?? "");
             if (p.Length == 0) { Log("launch vacio (sin configurar)"); return; }
             string pn = TargetProcName(p, args);
+
+            // Si ya tiene una ventana abierta (incluso minimizada), traerla al frente SIN abrir otra instancia nueva
+            IntPtr existing = FindAppWindow(p, pn);
+            if (existing != IntPtr.Zero)
+            {
+                if (screen == "secondary") PlaceOnSecondary(existing);
+                else ForceFront(existing);
+                Log("ya abierto -> al frente: " + pn);
+                return;
+            }
+
             if (pn.Equals("Discord", StringComparison.OrdinalIgnoreCase) && Process.GetProcessesByName("Discord").Length > 0)
             {
                 Process.Start(new ProcessStartInfo("discord://-/channels/@me") { UseShellExecute = true });
@@ -673,7 +748,7 @@ class Botonera
             }
             if (screen == "secondary")
             {
-                new Thread(delegate() { MoveToSecondary(pn); }) { IsBackground = true }.Start();
+                new Thread(delegate() { MoveToSecondary(p, pn); }) { IsBackground = true }.Start();
             }
         }
         catch (Exception e) { Log("launch ERROR " + path + ": " + e.Message); }
@@ -685,6 +760,17 @@ class Botonera
         if (u.Contains("mail.google.com")) return new string[] { "gmail", "recibidos", "inbox" };
         if (u.Contains("web.whatsapp.com")) return new string[] { "whatsapp" };
         if (u.Contains("google.com")) return new string[] { "google", "nueva pestaña", "new tab" };
+        try
+        {
+            if (u.StartsWith("http://") || u.StartsWith("https://"))
+            {
+                string host = new Uri(url).Host.ToLowerInvariant();
+                if (host.StartsWith("www.")) host = host.Substring(4);
+                int dot = host.IndexOf('.');
+                if (dot > 1) return new string[] { host.Substring(0, dot) };
+            }
+        }
+        catch { }
         return new string[0];
     }
     static bool FocusExistingTab(string url, string screen)
@@ -693,28 +779,56 @@ class Botonera
         if (kws.Length == 0) return false;
         try
         {
-            var cond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem);
+            var pids = new HashSet<int>();
             foreach (var name in new string[] { "chrome", "msedge", "brave", "firefox", "opera" })
+                foreach (var p in Process.GetProcessesByName(name)) pids.Add(p.Id);
+            if (pids.Count == 0) return false;
+
+            var bWins = new List<IntPtr>();
+            EnumWindows(delegate(IntPtr h, IntPtr lp) {
+                if (!IsWindowVisible(h) && !IsIconic(h)) return true;
+                if (GetWindow(h, 4) != IntPtr.Zero) return true;
+                uint pid; GetWindowThreadProcessId(h, out pid);
+                if (pids.Contains((int)pid) && GetWindowTextLength(h) > 0) bWins.Add(h);
+                return true;
+            }, IntPtr.Zero);
+
+            // 1) Rapido: si alguna ventana ya tiene esa pestaña activa en el titulo, traerla directo
+            foreach (var h in bWins)
             {
-                foreach (var p in Process.GetProcessesByName(name))
+                string wt = WinTitle(h).ToLowerInvariant();
+                foreach (var kw in kws)
                 {
-                    if (p.MainWindowHandle == IntPtr.Zero) continue;
-                    var root = AutomationElement.FromHandle(p.MainWindowHandle);
-                    var tabs = root.FindAll(TreeScope.Descendants, cond);
-                    foreach (AutomationElement t in tabs)
+                    if (wt.Contains(kw))
                     {
-                        string tn = (t.Current.Name ?? "").ToLowerInvariant();
-                        foreach (var kw in kws)
+                        if (screen == "secondary") PlaceOnSecondary(h);
+                        else ForceFront(h);
+                        Log("pestana activa OK: " + WinTitle(h));
+                        return true;
+                    }
+                }
+            }
+
+            // 2) Buscar entre todas las pestañas abiertas de cada ventana del navegador
+            var cond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem);
+            foreach (var h in bWins)
+            {
+                var root = AutomationElement.FromHandle(h);
+                var tabs = root.FindAll(TreeScope.Descendants, cond);
+                foreach (AutomationElement t in tabs)
+                {
+                    string tn = (t.Current.Name ?? "").ToLowerInvariant();
+                    foreach (var kw in kws)
+                    {
+                        if (tn.Contains(kw))
                         {
-                            if (tn.Contains(kw))
-                            {
-                                object pat;
-                                if (t.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat)) ((SelectionItemPattern)pat).Select();
-                                if (screen == "secondary") PlaceOnSecondary(p.MainWindowHandle);
-                                else ForceFront(p.MainWindowHandle);
-                                Log("pestana existente OK: " + t.Current.Name);
-                                return true;
-                            }
+                            object pat;
+                            if (t.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat)) ((SelectionItemPattern)pat).Select();
+                            else if (t.TryGetCurrentPattern(InvokePattern.Pattern, out pat)) ((InvokePattern)pat).Invoke();
+                            if (screen == "secondary") PlaceOnSecondary(h);
+                            else ForceFront(h);
+                            Log("pestana existente OK: " + t.Current.Name);
+                            return true;
                         }
                     }
                 }
@@ -727,11 +841,22 @@ class Botonera
     {
         try
         {
-            if (FocusExistingTab(url, screen)) return;
-            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-            Log("url OK: " + url);
             bool isDiscord = url.StartsWith("discord:", StringComparison.OrdinalIgnoreCase);
             bool isSteam = url.StartsWith("steam:", StringComparison.OrdinalIgnoreCase);
+            if (isSteam)
+            {
+                IntPtr sh = FindWindowForProcs(new string[] { "steamwebhelper", "steam" });
+                if (sh != IntPtr.Zero)
+                {
+                    if (screen == "secondary") PlaceOnSecondary(sh);
+                    else ForceFront(sh);
+                    Log("ya abierto -> al frente: Steam");
+                    return;
+                }
+            }
+            if (!isDiscord && !isSteam && FocusExistingTab(url, screen)) return;
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            Log("url OK: " + url);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 for (int intento = 0; intento < 3; intento++)
@@ -740,15 +865,7 @@ class Botonera
                     try
                     {
                         string[] names = isDiscord ? new string[] { "Discord" } : (isSteam ? new string[] { "steamwebhelper", "steam" } : new string[] { "chrome", "msedge", "firefox", "brave" });
-                        IntPtr h = IntPtr.Zero;
-                        foreach (var name in names)
-                        {
-                            foreach (var p in Process.GetProcessesByName(name))
-                            {
-                                if (p.MainWindowHandle != IntPtr.Zero) { h = p.MainWindowHandle; break; }
-                            }
-                            if (h != IntPtr.Zero) break;
-                        }
+                        IntPtr h = FindWindowForProcs(names);
                         if (h != IntPtr.Zero)
                         {
                             if (screen == "secondary") PlaceOnSecondary(h);
