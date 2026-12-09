@@ -194,41 +194,161 @@ class Botonera
         if (down) { foreach (var k in keys) KeyScan(k, false); }
         else { for (int i = keys.Count - 1; i >= 0; i--) KeyScan(keys[i], true); }
     }
-    // Volumen GENERAL de Windows usando Core Audio directamente (Endpoint.SetMasterVolumeLevelScalar / SetMute)
-    // up/down: sube/baja 4%. mute: silencia/activa con lectura real.
+    // Volumen GENERAL del auricular usando Core Audio directamente en TODAS las salidas del auricular
+    // (ej. HyperX Cloud Alpha S Game + Chat juntos) + la salida predeterminada de Windows.
+    // up/down: sube/baja 5% sincronizado. mute: silencia/activa todo el auricular.
+    static DateTime LastEnsureCheck = DateTime.MinValue;
+    static void EnsureHeadsetDefaultThrottled(bool force = false)
+    {
+        if (!force && (DateTime.UtcNow - LastEnsureCheck).TotalSeconds < 10) return;
+        LastEnsureCheck = DateTime.UtcNow;
+        EnsureHeadsetDefault();
+    }
+
+    static void EnsureHeadsetDefault()
+    {
+        try
+        {
+            var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            IMMDeviceCollection col;
+            if (en.EnumAudioEndpoints(0, 1, out col) != 0 || col == null) return;
+            uint cnt; col.GetCount(out cnt);
+            string gameId = null, gameName = null;
+            for (uint i = 0; i < cnt; i++)
+            {
+                IMMDevice d; if (col.Item(i, out d) != 0 || d == null) continue;
+                string n = DeviceName(d);
+                if (n != null && n.IndexOf("HyperX Cloud Alpha S Game", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    d.GetId(out gameId); gameName = n; break;
+                }
+            }
+            if (string.IsNullOrEmpty(gameId)) return;
+            bool needSwitch = false;
+            for (int r = 0; r < 3; r++)
+            {
+                IMMDevice dd;
+                if (en.GetDefaultAudioEndpoint(0, r, out dd) == 0 && dd != null)
+                {
+                    string curId; dd.GetId(out curId);
+                    if (!string.Equals(curId, gameId, StringComparison.OrdinalIgnoreCase)) { needSwitch = true; break; }
+                }
+            }
+            if (needSwitch)
+            {
+                var pc = (IPolicyConfig)new PolicyConfigClient();
+                for (int r = 0; r < 3; r++) pc.SetDefaultEndpoint(gameId, r);
+                Log("audio: salida predeterminada fijada en " + gameName);
+            }
+        }
+        catch { }
+    }
+
+    static List<IAudioEndpointVolume> HeadsetEndpoints()
+    {
+        var list = new List<IAudioEndpointVolume>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+        Action<IMMDevice, bool> addDev = (dev, front) =>
+        {
+            if (dev == null) return;
+            try
+            {
+                string id; dev.GetId(out id);
+                if (string.IsNullOrEmpty(id) || !seen.Add(id)) return;
+                Guid g = typeof(IAudioEndpointVolume).GUID; object o;
+                if (dev.Activate(ref g, 23, IntPtr.Zero, out o) == 0 && o != null)
+                {
+                    var epv = (IAudioEndpointVolume)o;
+                    if (front) list.Insert(0, epv); else list.Add(epv);
+                }
+            }
+            catch { }
+        };
+        try
+        {
+            IMMDeviceCollection col;
+            if (en.EnumAudioEndpoints(0, 1, out col) == 0 && col != null)
+            {
+                uint cnt; col.GetCount(out cnt);
+                for (uint i = 0; i < cnt; i++)
+                {
+                    IMMDevice d; if (col.Item(i, out d) != 0 || d == null) continue;
+                    string n = DeviceName(d) ?? "";
+                    bool isGame = n.IndexOf("HyperX Cloud Alpha S Game", StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool isHeadset = isGame ||
+                                     n.IndexOf("HyperX", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                     n.IndexOf("Headset", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                     n.IndexOf("Headphone", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                     n.IndexOf("Auricular", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (isHeadset) addDev(d, isGame);
+                }
+            }
+        }
+        catch { }
+        for (int r = 0; r <= 1; r++)
+        {
+            try { IMMDevice d; if (en.GetDefaultAudioEndpoint(0, r, out d) == 0) addDev(d, list.Count == 0); } catch { }
+        }
+        return list;
+    }
+
     static void Volume(string dir)
     {
+        EnsureHeadsetDefaultThrottled();
         byte vk = dir == "up" ? VOL_UP : (dir == "mute" ? VOL_MUTE : VOL_DN);
-        float before = -1f;
-        try { Endpoint().GetMasterVolumeLevelScalar(out before); } catch { }
+        var eps = HeadsetEndpoints();
+        if (eps.Count == 0) return;
 
-        // 1) Tecla multimedia por VK (no scancode) -> MUESTRA la barra de volumen de Windows (OSD) y mueve el nivel.
+        Guid g = Guid.Empty;
+        if (dir == "mute")
+        {
+            bool wasMuted = false;
+            try { eps[0].GetMute(out wasMuted); } catch { }
+            bool nextMute = !wasMuted;
+            foreach (var ep in eps) { try { ep.SetMute(nextMute, ref g); } catch { } }
+            Log("volumen mute -> " + VolInfo() + " [" + eps.Count + "]");
+            return;
+        }
+
+        float before = 0.5f;
+        try { eps[0].GetMasterVolumeLevelScalar(out before); } catch { }
+        float step = 0.05f;
+        float next = dir == "up" ? Math.Min(1f, before + step) : Math.Max(0f, before - step);
+
+        // Dispara el OSD visual de Windows y enseguida fija el nivel exacto en todas las salidas del auricular (Game + Chat)
         try { keybd_event(vk, 0, 0, UIntPtr.Zero); keybd_event(vk, 0, KEYUP, UIntPtr.Zero); } catch { }
-        Thread.Sleep(70);
+        Thread.Sleep(25);
 
-        // 2) Respaldo Core Audio: si la tecla multimedia no movio el nivel (pasa en algunas PC), lo movemos a mano.
-        if (dir != "mute")
+        foreach (var ep in eps)
         {
             try
             {
-                var ep = Endpoint(); Guid g = Guid.Empty;
-                float after; ep.GetMasterVolumeLevelScalar(out after);
-                if (before >= 0 && Math.Abs(after - before) < 0.005f)
-                {
-                    float step = 0.04f;
-                    float next = dir == "up" ? Math.Min(1f, before + step) : Math.Max(0f, before - step);
-                    ep.SetMasterVolumeLevelScalar(next, ref g);
-                    if (dir == "up" && next > 0) ep.SetMute(false, ref g);
-                }
+                ep.SetMasterVolumeLevelScalar(next, ref g);
+                if (dir == "up" && next > 0f) ep.SetMute(false, ref g);
             }
             catch (Exception ex) { Log("Volume CoreAudio err: " + ex.Message); }
         }
 
-        Thread.Sleep(40);
-        Log("volumen " + dir + " -> " + VolInfo());
+        Log("volumen " + dir + " -> " + VolInfo() + " [" + eps.Count + "]");
     }
 
-    // ===== Core Audio (solo para LEER el estado real: mute y nivel del parlante/auricular por defecto) =====
+    // ===== Core Audio (dispositivos, propiedades, PolicyConfig y sesiones en TODAS las salidas activas) =====
+    [DllImport("ole32.dll")] static extern int PropVariantClear(ref PROPVARIANT pvar);
+    [StructLayout(LayoutKind.Sequential)] struct PROPERTYKEY { public Guid fmtid; public int pid; }
+    [StructLayout(LayoutKind.Sequential)] struct PROPVARIANT { public ushort vt, r1, r2, r3; public IntPtr p1, p2; }
+    [Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore { int GetCount(out int c); int GetAt(int i, out PROPERTYKEY k); int GetValue(ref PROPERTYKEY k, out PROPVARIANT v); }
+    [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceCollection { int GetCount(out uint c); int Item(uint i, out IMMDevice d); }
+    [Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPolicyConfig
+    {
+        int u1(); int u2(); int u3(); int u4(); int u5(); int u6(); int u7(); int u8(); int u9(); int u10();
+        int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string wszDeviceId, int role);
+    }
+    [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")] class PolicyConfigClient { }
+
     [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IAudioEndpointVolume
     {
@@ -240,15 +360,38 @@ class Botonera
         int SetMute([MarshalAs(UnmanagedType.Bool)] bool m, ref Guid g); int GetMute([MarshalAs(UnmanagedType.Bool)] out bool m);
     }
     [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IMMDevice { int Activate(ref Guid id, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o); }
+    interface IMMDevice
+    {
+        int Activate(ref Guid id, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+        int OpenPropertyStore(int mode, out IPropertyStore props);
+        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    }
     [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IMMDeviceEnumerator { int EnumAudioEndpoints(int f, int s, out IntPtr d); int GetDefaultAudioEndpoint(int flow, int role, out IMMDevice d); }
+    interface IMMDeviceEnumerator { int EnumAudioEndpoints(int f, int s, out IMMDeviceCollection d); int GetDefaultAudioEndpoint(int flow, int role, out IMMDevice d); }
     [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator { }
+
+    static string DeviceName(IMMDevice d)
+    {
+        if (d == null) return null;
+        PROPVARIANT v = new PROPVARIANT();
+        try
+        {
+            IPropertyStore ps;
+            if (d.OpenPropertyStore(0, out ps) != 0 || ps == null) return null;
+            var pk = new PROPERTYKEY { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 14 };
+            if (ps.GetValue(ref pk, out v) != 0 || v.p1 == IntPtr.Zero) return null;
+            return Marshal.PtrToStringUni(v.p1);
+        }
+        catch { return null; }
+        finally { try { PropVariantClear(ref v); } catch { } }
+    }
 
     static IAudioEndpointVolume Endpoint()
     {
+        var eps = HeadsetEndpoints();
+        if (eps.Count > 0) return eps[0];
         var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-        IMMDevice d; Marshal.ThrowExceptionForHR(en.GetDefaultAudioEndpoint(0, 1, out d));
+        IMMDevice d; Marshal.ThrowExceptionForHR(en.GetDefaultAudioEndpoint(0, 0, out d));
         Guid g = typeof(IAudioEndpointVolume).GUID; object o;
         Marshal.ThrowExceptionForHR(d.Activate(ref g, 23, IntPtr.Zero, out o));
         return (IAudioEndpointVolume)o;
@@ -260,7 +403,7 @@ class Botonera
         catch (Exception x) { return "? " + x.Message; }
     }
 
-    // ===== Core Audio por programa (IAudioSessionManager2) =====
+    // ===== Core Audio por programa en TODAS las salidas activas (IAudioSessionManager2) =====
     [Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IAudioSessionManager2
     {
@@ -301,77 +444,117 @@ class Botonera
         int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
     }
 
-    static bool MatchProc(string procName, string filter)
+    static bool MatchProc(string procName, string dispName, string filter)
     {
         if (string.IsNullOrEmpty(filter)) return true;
         string f = filter.Trim();
         if (f.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) f = f.Substring(0, f.Length - 4);
-        return string.Equals(procName, f, StringComparison.OrdinalIgnoreCase) ||
-               procName.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0;
+        if (!string.IsNullOrEmpty(procName) &&
+            (string.Equals(procName, f, StringComparison.OrdinalIgnoreCase) ||
+             procName.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0)) return true;
+        if (!string.IsNullOrEmpty(dispName) && dispName.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        return false;
     }
 
-    static void ForEachAppSession(string filter, Action<ISimpleAudioVolume, string> fn)
+    static void ForEachAppSession(string filter, Action<ISimpleAudioVolume, int, string> fn)
     {
         var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-        IMMDevice d; Marshal.ThrowExceptionForHR(en.GetDefaultAudioEndpoint(0, 1, out d));
-        Guid g = typeof(IAudioSessionManager2).GUID; object o;
-        Marshal.ThrowExceptionForHR(d.Activate(ref g, 23, IntPtr.Zero, out o));
-        var mgr = (IAudioSessionManager2)o;
-        IAudioSessionEnumerator se;
-        Marshal.ThrowExceptionForHR(mgr.GetSessionEnumerator(out se));
-        int n; se.GetCount(out n);
-        for (int i = 0; i < n; i++)
+        IMMDeviceCollection col;
+        if (en.EnumAudioEndpoints(0, 1, out col) != 0 || col == null) return;
+        uint epCount; col.GetCount(out epCount);
+        Guid gMgr = typeof(IAudioSessionManager2).GUID;
+        for (uint e = 0; e < epCount; e++)
         {
-            object sess = null;
+            IMMDevice dev = null;
+            object mgrObj = null;
+            IAudioSessionEnumerator se = null;
             try
             {
-                if (se.GetSession(i, out sess) != 0 || sess == null) continue;
-                var sc2 = sess as IAudioSessionControl2;
-                var sav = sess as ISimpleAudioVolume;
-                if (sc2 == null || sav == null) continue;
-                uint pid = 0; sc2.GetProcessId(out pid);
-                if (pid == 0) continue;
-                string pname = "";
-                try { pname = Process.GetProcessById((int)pid).ProcessName; } catch { continue; }
-                if (MatchProc(pname, filter)) fn(sav, pname);
+                if (col.Item(e, out dev) != 0 || dev == null) continue;
+                if (dev.Activate(ref gMgr, 23, IntPtr.Zero, out mgrObj) != 0 || mgrObj == null) continue;
+                var mgr = (IAudioSessionManager2)mgrObj;
+                if (mgr.GetSessionEnumerator(out se) != 0 || se == null) continue;
+                int n; se.GetCount(out n);
+                for (int i = 0; i < n; i++)
+                {
+                    object sess = null;
+                    try
+                    {
+                        if (se.GetSession(i, out sess) != 0 || sess == null) continue;
+                        var sc2 = sess as IAudioSessionControl2;
+                        var sav = sess as ISimpleAudioVolume;
+                        if (sc2 == null || sav == null) continue;
+                        uint pid = 0; sc2.GetProcessId(out pid);
+                        if (pid == 0) continue;
+                        string pname = "";
+                        try { pname = Process.GetProcessById((int)pid).ProcessName; } catch { continue; }
+                        string dname = "";
+                        try { sc2.GetDisplayName(out dname); } catch { }
+                        int state = 0;
+                        try { sc2.GetState(out state); } catch { }
+                        if (MatchProc(pname, dname, filter)) fn(sav, state, pname);
+                    }
+                    catch { }
+                    finally { if (sess != null && Marshal.IsComObject(sess)) try { Marshal.ReleaseComObject(sess); } catch { } }
+                }
             }
             catch { }
-            finally { if (sess != null && Marshal.IsComObject(sess)) try { Marshal.ReleaseComObject(sess); } catch { } }
+            finally
+            {
+                if (se != null && Marshal.IsComObject(se)) try { Marshal.ReleaseComObject(se); } catch { }
+                if (mgrObj != null && Marshal.IsComObject(mgrObj)) try { Marshal.ReleaseComObject(mgrObj); } catch { }
+                if (dev != null && Marshal.IsComObject(dev)) try { Marshal.ReleaseComObject(dev); } catch { }
+            }
         }
+        if (Marshal.IsComObject(col)) try { Marshal.ReleaseComObject(col); } catch { }
     }
 
     static void AppVolume(string proc, string dir)
     {
+        EnsureHeadsetDefaultThrottled();
         if (string.IsNullOrEmpty(proc)) return;
         string d = string.IsNullOrEmpty(dir) ? "mute" : dir.ToLowerInvariant();
         Guid ctx = Guid.Empty;
-        int hits = 0;
-        bool? targetMute = null;
-        float lastLvl = 0f; bool lastMute = false;
         try
         {
-            ForEachAppSession(proc, (sav, pname) =>
+            // Pasada 1: leer volumen/mute actual priorizando la sesion ACTIVA (state == 1, la que esta sonando de verdad)
+            int found = 0;
+            bool hasActive = false;
+            float baseVol = 1f;
+            bool baseMute = false;
+            ForEachAppSession(proc, (sav, state, pname) =>
             {
-                hits++;
-                if (d == "mute")
+                found++;
+                if (!hasActive && (found == 1 || state == 1))
                 {
-                    bool m; sav.GetMute(out m);
-                    if (!targetMute.HasValue) targetMute = !m;
-                    sav.SetMute(targetMute.Value, ref ctx);
-                    lastMute = targetMute.Value;
-                    sav.GetMasterVolume(out lastLvl);
-                }
-                else
-                {
-                    float l; sav.GetMasterVolume(out l);
-                    l = Math.Max(0f, Math.Min(1f, l + (d == "up" ? 0.06f : -0.06f)));
-                    sav.SetMasterVolume(l, ref ctx);
-                    if (d == "up" && l > 0f) sav.SetMute(false, ref ctx);
-                    lastLvl = l;
-                    sav.GetMute(out lastMute);
+                    sav.GetMasterVolume(out baseVol);
+                    sav.GetMute(out baseMute);
+                    if (state == 1) hasActive = true;
                 }
             });
-            Log("appvol " + proc + " " + d + " -> " + (hits == 0 ? "sin sesion activa" : (Math.Round(lastLvl * 100) + "%" + (lastMute ? " (MUTE)" : "") + " [" + hits + "]")));
+
+            if (found == 0)
+            {
+                Log("appvol " + proc + " " + d + " -> sin sesion activa");
+                return;
+            }
+
+            bool targetMute = d == "mute" ? !baseMute : (d == "up" ? false : baseMute);
+            float targetVol = d == "mute" ? baseVol : Math.Max(0f, Math.Min(1f, baseVol + (d == "up" ? 0.08f : -0.08f)));
+
+            // Pasada 2: aplicar el mismo nivel a TODAS las sesiones del programa en todas las salidas (Game + Chat)
+            int hits = 0;
+            ForEachAppSession(proc, (sav, state, pname) =>
+            {
+                hits++;
+                if (d == "mute") sav.SetMute(targetMute, ref ctx);
+                else
+                {
+                    sav.SetMasterVolume(targetVol, ref ctx);
+                    if (d == "up" && targetVol > 0f) sav.SetMute(false, ref ctx);
+                }
+            });
+            Log("appvol " + proc + " " + d + " -> " + Math.Round(targetVol * 100) + "%" + (targetMute ? " (MUTE)" : "") + " [" + hits + "]");
         }
         catch (Exception e) { Log("appvol err " + proc + ": " + e.Message); }
     }
@@ -382,7 +565,7 @@ class Botonera
         int hits = 0; bool anyUnmuted = false;
         try
         {
-            ForEachAppSession(proc, (sav, pname) =>
+            ForEachAppSession(proc, (sav, state, pname) =>
             {
                 hits++;
                 bool m; sav.GetMute(out m);
@@ -396,7 +579,7 @@ class Botonera
     static List<string> ActiveAudioApps()
     {
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        try { ForEachAppSession("", (sav, pname) => { if (!string.IsNullOrEmpty(pname)) set.Add(pname); }); } catch { }
+        try { ForEachAppSession("", (sav, state, pname) => { if (!string.IsNullOrEmpty(pname)) set.Add(pname); }); } catch { }
         var list = new List<string>(set);
         list.Sort(StringComparer.OrdinalIgnoreCase);
         return list;
@@ -1542,6 +1725,7 @@ class Botonera
         try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)768; } catch { }   // TLS 1.2/1.1 para hablar con GitHub
         ReadLocalVer();
         LoadConfig(true);
+        EnsureHeadsetDefaultThrottled(true);
         SystemEvents.SessionEnding += delegate { try { Log("Windows apagandose -> apagando celular..."); Run(Adb, "shell reboot -p"); } catch { } };
         Listener = new HttpListener();
         try
